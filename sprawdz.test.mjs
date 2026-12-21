@@ -3,15 +3,49 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   targetYear, parseRobots, robotsAllows, decodeHtml, findLinks, hasAnyHarmonogram, fragmentUrls, normalize,
-  parseHarmonogram, validate, entriesFromParsed, applyEntries, sameDates, hasYear, serialize, decide,
+  parseHarmonogram, parseDates, validate, entriesFromParsed, applyEntries, sameDates, hasYear, serialize, decide,
 } from './sprawdz.mjs';
 
 const fx = (y) => fs.readFileSync(new URL(`./test/fixtures/harmonogram-${y}.txt`, import.meta.url), 'utf8');
 // stałe dane testowe (nie czytamy żywego terminy.json, bo automat go zmienia)
+const DATES_2027 = {
+  e8: {
+    polski: '2027-05-10T09:00:00+02:00', matematyka: '2027-05-11T09:00:00+02:00', obcy: '2027-05-12T09:00:00+02:00',
+    dodatkowy: { polski: '2027-06-09T09:00:00+02:00', matematyka: '2027-06-10T09:00:00+02:00', obcy: '2027-06-11T09:00:00+02:00' },
+    wyniki: '2027-07-06',
+  },
+  matura: {
+    polski: '2027-05-04T09:00:00+02:00', matematyka: '2027-05-05T09:00:00+02:00', obcy: '2027-05-06T09:00:00+02:00',
+    rozszerzoneOd: '2027-05-07', pisemneDo: '2027-05-24', ustneOd: '2027-05-06', ustneDo: '2027-05-31',
+    dodatkowy: { od: '2027-06-01', do: '2027-06-16', ustneOd: '2027-06-07', ustneDo: '2027-06-09' },
+    poprawkowa: '2027-08-23T09:00:00+02:00', poprawkowaUstna: '2027-08-24', poprawkowaMiejsce: '2027-08-10',
+    wyniki: '2027-07-09', wynikiPoprawkowa: '2027-09-10',
+  },
+};
+const DATES_2026 = {
+  e8: {
+    polski: '2026-05-11T09:00:00+02:00', matematyka: '2026-05-12T09:00:00+02:00', obcy: '2026-05-13T09:00:00+02:00',
+    dodatkowy: { polski: '2026-06-08T09:00:00+02:00', matematyka: '2026-06-09T09:00:00+02:00', obcy: '2026-06-10T09:00:00+02:00' },
+    wyniki: '2026-07-03',
+  },
+  matura: {
+    polski: '2026-05-04T09:00:00+02:00', matematyka: '2026-05-05T09:00:00+02:00', obcy: '2026-05-06T09:00:00+02:00',
+    rozszerzoneOd: '2026-05-07', pisemneDo: '2026-05-21', ustneOd: '2026-05-07', ustneDo: '2026-05-30',
+    dodatkowy: { od: '2026-06-01', do: '2026-06-16', ustneOd: '2026-06-08', ustneDo: '2026-06-10' },
+    poprawkowa: '2026-08-24T09:00:00+02:00', poprawkowaUstna: '2026-08-25', poprawkowaMiejsce: '2026-08-10',
+    wyniki: '2026-07-08', wynikiPoprawkowa: '2026-09-11',
+  },
+};
 const CURRENT = {
   updated: '2026-12-21',
   checked: '2026-12-21',
   source: 'https://egzaminy.gov.pl/pliki/4656/99d14cc9',
+  e8: [{ year: 2027, start: '2027-05-10T09:00:00+02:00', label: 'Egzamin ósmoklasisty 2027', first: 'język polski', dates: DATES_2027.e8 }],
+  matura: [{ year: 2027, start: '2027-05-04T09:00:00+02:00', label: 'Matura 2027', first: 'język polski (poziom podstawowy)', dates: DATES_2027.matura }],
+};
+// stary format (bez pola dates) – aplikacja i automat muszą go nadal rozumieć
+const CURRENT_OLD = {
+  ...CURRENT,
   e8: [{ year: 2027, start: '2027-05-10T09:00:00+02:00', label: 'Egzamin ósmoklasisty 2027', first: 'język polski' }],
   matura: [{ year: 2027, start: '2027-05-04T09:00:00+02:00', label: 'Matura 2027', first: 'język polski (poziom podstawowy)' }],
 };
@@ -95,6 +129,45 @@ test('parser: komunikat na 2026', () => {
   assert.deepEqual(validate(p, 2026), []);
 });
 
+test('parser: daty dodatkowe (dates) z komunikatu na 2027 i 2026', () => {
+  const p27 = parseHarmonogram(fx(2027), 2027);
+  assert.deepEqual(p27.notes, []);
+  assert.deepEqual(p27.dates, DATES_2027);
+  const p26 = parseHarmonogram(fx(2026), 2026);
+  assert.deepEqual(p26.notes, []);
+  assert.deepEqual(p26.dates, DATES_2026);
+});
+
+test('parser: pole, którego nie da się odczytać, jest pomijane z ostrzeżeniem i nie blokuje reszty ani dat podstawowych', () => {
+  const broken = fx(2027)
+    .replace('Termin ogłaszania wyników egzaminu ósmoklasisty', 'Coś innego o wynikach')
+    .replace(/H A RMONOGRAM EGZAMINU MATURALNEGO W TERMINIE POPRAWKOWYM/, 'INNY NAGŁÓWEK')
+    .replace('od 6 do 31 maja', 'w maju');
+  assert.notEqual(broken, fx(2027));
+  const p = parseHarmonogram(broken, 2027);
+  assert.deepEqual(p.warnings, []);
+  assert.deepEqual(validate(p, 2027), []);               // dat podstawowych to nie dotyka
+  assert.equal(p.dates.e8.wyniki, undefined);
+  assert.equal(p.dates.matura.poprawkowa, undefined);
+  assert.equal(p.dates.matura.ustneOd, undefined);
+  assert.equal(p.dates.e8.polski, '2027-05-10T09:00:00+02:00');
+  assert.equal(p.dates.matura.wyniki, '2027-07-09');
+  assert.ok(p.notes.some((n) => /E8 wyniki/.test(n)));
+  assert.ok(p.notes.some((n) => /poprawkowa/.test(n)));
+  assert.ok(p.notes.some((n) => /ustnej/.test(n)));
+  // wpisy do terminy.json nadal powstają (bez brakujących pól)
+  assert.equal(entriesFromParsed(p, 2027).e8.start, '2027-05-10T09:00:00+02:00');
+  // zły dzień tygodnia przy dacie dodatkowej → tylko to pole pominięte
+  const wd = parseHarmonogram(fx(2027).replace('2 3 sierpnia 202 7 r. ( poniedziałek )', '2 3 sierpnia 202 7 r. ( wtorek )'), 2027);
+  assert.equal(wd.dates.matura.poprawkowa, undefined);
+  assert.equal(wd.dates.matura.poprawkowaUstna, '2027-08-24');
+  assert.ok(wd.notes.some((n) => /poprawkowa \(pisemna\)/.test(n)));
+  // pusty tekst: żadnych dat, tylko ostrzeżenia, bez wyjątku
+  const empty = parseDates('', 2027);
+  assert.deepEqual(empty.dates, { e8: {}, matura: {} });
+  assert.ok(empty.notes.length > 5);
+});
+
 test('walidacja: zły rok, uszkodzony tekst, zła godzina', () => {
   // komunikat na 2026 zinterpretowany jako 2027
   assert.ok(validate(parseHarmonogram(fx(2026), 2027), 2027).length > 0);
@@ -124,6 +197,9 @@ test('wpisy do terminy.json zgodne z formatem aplikacji i z danymi startowymi', 
   assert.deepEqual(e.e8, CURRENT.e8[0]);
   assert.deepEqual(e.matura, CURRENT.matura[0]);
   assert.equal(sameDates(CURRENT, 2027, e), true);
+  assert.equal(sameDates(CURRENT_OLD, 2027, e), false); // stary plik bez dates zostanie uzupełniony przy najbliższym sprawdzeniu
+  const old = applyEntries({ ...CURRENT_OLD }, 2027, e, { today: '2026-12-22', source: 's' });
+  assert.deepEqual(old.e8[0].dates, DATES_2027.e8);
   assert.equal(hasYear(CURRENT, 2027), true);
   assert.equal(hasYear(CURRENT, 2028), false);
 });
@@ -171,10 +247,24 @@ test('decide (4): podejrzane wyniki nie ruszają dat i dają Issue', () => {
   assert.deepEqual(prob.data.matura, CURRENT.matura);
 });
 
+test('decide: sama zmiana pola dates (start bez zmian) też jest aktualizacją', () => {
+  const p = parsed2027();
+  p.dates.matura.wyniki = '2027-07-12'; // udawana poprawka daty wyników
+  const out = decide({ today: '2027-02-05', current: CURRENT, year: 2027, found: { status: 'ok', url: 'https://x/pdf', parsed: p, problems: [] } });
+  assert.equal(out.changed, true);
+  assert.equal(out.data.matura[0].dates.wyniki, '2027-07-12');
+  assert.equal(out.data.matura[0].start, CURRENT.matura[0].start);
+});
+
 test('serialize: stabilny, jeden wpis w linii, czytelny dla aplikacji', () => {
   const s = serialize(CURRENT);
   assert.deepEqual(JSON.parse(s), CURRENT);
   assert.equal(serialize(JSON.parse(s)), s);
   assert.match(s, /\n    \{ "year": 2027, "start": "2027-05-10T09:00:00\+02:00"/);
   assert.match(serialize({ e8: [], matura: [] }), /"e8": \[\]/);
+  assert.match(s, /"dates": \{\n        "polski": "2027-05-10T09:00:00\+02:00"/);
+  assert.match(s, /"dodatkowy": \{ "polski": "2027-06-09T09:00:00\+02:00"/);
+  // stary format (bez dates) zapisuje się tak jak dotąd, w jednej linii
+  assert.deepEqual(JSON.parse(serialize(CURRENT_OLD)), CURRENT_OLD);
+  assert.match(serialize(CURRENT_OLD), /\n    \{ "year": 2027, "start": "2027-05-10T09:00:00\+02:00", "label": "Egzamin ósmoklasisty 2027", "first": "język polski" \}/);
 });

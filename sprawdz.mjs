@@ -258,7 +258,148 @@ export function parseHarmonogram(rawText, year) {
     } else res.warnings.push(`Matura: brak wiersza „${subj} – pp”`);
   }
   res.matura.hourPolish = /Godzina 9:00/.test(wrt) ? '9:00' : null;
+  // Dodatkowe daty (dla FAQ w aplikacji): nigdy nie blokują dat podstawowych, braki trafiają do `notes` (ostrzeżenia w logu).
+  const more = parseDates(t, year);
+  res.dates = more.dates;
+  res.notes = more.notes;
   return res;
+}
+
+// ======================================================================================
+// Dodatkowe daty z komunikatu (pole `dates` w terminy.json) – każda osobno, błąd jednej nie psuje reszty
+// ======================================================================================
+const WD_ROW = WD.slice(1).concat(WD[0]).join('|');
+const monthOf = (isoDate) => Number(isoDate.slice(5, 7));
+const dtIso = (isoDate, hour) => {
+  const [h, m] = hour.split(':').map(Number);
+  return `${isoDate}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00+02:00`; // maj–wrzesień = czas letni
+};
+
+/** Wiersze tabeli dni pisemnych („4 wtorek …”) z fragmentu tekstu: [{ date, day }] w kolejności; zły dzień tygodnia = wiersz pominięty + ostrzeżenie. */
+function weekdayRows(chunk, year, month, notes, label) {
+  const rows = [];
+  for (const m of chunk.matchAll(new RegExp('(?<![\\d,])(\\d{1,2}) (' + WD_ROW + ') (?=\\p{L})', 'gu'))) {
+    const d = iso(year, month, +m[1]);
+    if (new Date(d + 'T12:00:00Z').getUTCMonth() !== month) continue;
+    if (!checkWeekday(d, m[2])) { notes.push(`${label}: dzień tygodnia (${m[2]}) nie pasuje do daty ${d} – wiersz pominięty`); continue; }
+    rows.push(d);
+  }
+  return rows;
+}
+
+/**
+ * Odczytuje z tekstu komunikatu daty potrzebne aplikacji poza „startem” egzaminu (terminy dodatkowe, wyniki, ustne, poprawka).
+ * Zwraca { dates: { e8: {...}, matura: {...} }, notes: [ostrzeżenia] }. Brakujące/niepewne pola są pomijane (z ostrzeżeniem).
+ */
+export function parseDates(t, year) {
+  const notes = [];
+  const e8 = {};
+  const matura = {};
+  const set = (obj, key, value, label, okMonths) => {
+    if (!value) { notes.push(`${label}: nie znaleziono`); return; }
+    if (!value.startsWith(String(year))) { notes.push(`${label}: ${value} nie jest w roku ${year} – pominięto`); return; }
+    if (okMonths && !okMonths.includes(monthOf(value))) { notes.push(`${label}: ${value} poza oczekiwanym miesiącem – pominięto`); return; }
+    obj[key] = value;
+  };
+  const after = (re, from = 0) => { const i = t.slice(from).search(re); return i < 0 ? -1 : i + from; };
+  const firstDate = (src, re) => { const m = src.match(re); return m ? toDate(m[1], m[2], m[3]) : null; };
+
+  // ---- E8 ----
+  const e8Start = t.search(/H ?ARMONOGRAM EGZAMINU Ó ?SMOKLASISTY/);
+  const e8End = t.search(/CZAS TRWANIA EGZAMINU Ó ?SMOKLASISTY/);
+  const e8Sec = e8Start >= 0 ? t.slice(e8Start, e8End > e8Start ? e8End : undefined) : '';
+  const item = new RegExp('(język polski|matematyka|język obcy nowożytny) – ' + dateRe + ' r\\. \\( ?(\\p{L}+) ?\\) – godz\\. ?(\\d{1,2}:\\d\\d)', 'gu');
+  const rows = [...e8Sec.matchAll(item)].map((m) => ({ subject: m[1], date: toDate(m[2], m[3], m[4]), weekday: m[5], hour: m[6] }));
+  const trio = (a) => a.length === 3 && a[0].subject === 'język polski' && a[1].subject === 'matematyka' && a[2].subject === 'język obcy nowożytny'
+    && a.every((r) => checkWeekday(r.date, r.weekday));
+  const names = ['polski', 'matematyka', 'obcy'];
+  const main = rows.slice(0, 3);
+  if (trio(main)) main.forEach((r, i) => set(e8, names[i], dtIso(r.date, r.hour), `E8 ${names[i]}`, [5]));
+  else notes.push('E8: termin główny – nie udało się odczytać trzech dni');
+  const extra = rows.slice(6, 9);
+  if (trio(extra)) {
+    const dod = {};
+    extra.forEach((r, i) => set(dod, names[i], dtIso(r.date, r.hour), `E8 dodatkowy ${names[i]}`, [6]));
+    if (Object.keys(dod).length === 3) e8.dodatkowy = dod;
+  } else notes.push('E8: termin dodatkowy – nie udało się odczytać trzech dni');
+  const e8Res = firstDate(t, new RegExp('Termin ogłaszania wyników egzaminu ósmoklasisty[^.]*?szkołom ' + dateRe + ' r\\.'));
+  set(e8, 'wyniki', e8Res, 'E8 wyniki', [6, 7]);
+
+  // ---- matura: termin główny ----
+  const mStart = t.search(spaced('HARMONOGRAM EGZAMINU MATURALNEGO W TERMINIE GŁÓWNYM'));
+  const mEnd = t.search(spaced('HARMONOGRAM EGZAMINU MATURALNEGO W TERMINIE DODATKOWYM'));
+  const mSec = mStart >= 0 ? t.slice(mStart, mEnd > mStart ? mEnd : undefined) : '';
+  const ustI = mSec.search(/Część ustna egzaminu maturalnego/);
+  const pisI = mSec.search(/Część pisemna egzaminu maturalnego/);
+  const mon = mSec.slice(pisI >= 0 ? pisI : 0).match(/Część pisemna egzaminu maturalnego (Maj|Kwiecień|Czerwiec)/i);
+  const mi = mon ? MONTH_NOM.indexOf(mon[1].toLowerCase()) : -1;
+  const wrt = pisI >= 0 ? mSec.slice(pisI) : '';
+  if (mi === 4) {
+    const pp = (subj) => { const m = wrt.match(new RegExp('(?<![\\d,])(\\d{1,2}) (' + WD_ROW + ') ' + subj + ' – pp')); return m ? { d: iso(year, mi, +m[1]), wd: m[2] } : null; };
+    const hour = /Godzina 9:00/.test(wrt) ? '9:00' : null;
+    for (const [key, subj] of [['polski', 'język polski'], ['matematyka', 'matematyka'], ['obcy', 'język angielski']]) {
+      const r = pp(subj);
+      if (r && hour && checkWeekday(r.d, r.wd)) set(matura, key, dtIso(r.d, hour), `Matura ${key} pp`, [5]);
+      else notes.push(`Matura ${key} pp: nie udało się odczytać dnia lub godziny`);
+    }
+    const days = weekdayRows(wrt, year, mi, notes, 'Matura pisemna');
+    const obcyD = matura.obcy?.slice(0, 10);
+    const next = obcyD ? days.find((d) => d > obcyD) : null;
+    set(matura, 'rozszerzoneOd', next, 'Matura: pierwszy dzień po języku obcym', [5]);
+    set(matura, 'pisemneDo', days.length ? days[days.length - 1] : null, 'Matura: ostatni dzień części pisemnej', [5]);
+  } else notes.push('Matura: nie znaleziono tabeli dni części pisemnej w maju');
+  // część ustna: język polski „7 – 8 , 10 – 13 … maja (17 dni)”, języki obce „od 6 do 31 maja”
+  if (ustI >= 0 && pisI > ustI) {
+    const oral = mSec.slice(ustI, pisI);
+    const pol = oral.match(/Część ustna egzaminu maturalnego (.*?) maja \(\d+ dni\)/);
+    const obce = oral.match(/od (\d{1,2}) do (\d{1,2}) maja/);
+    const nums = [...(pol ? pol[1].match(/\d{1,2}/g) : []) ?? [], ...(obce ? [obce[1], obce[2]] : [])].map(Number).filter((n) => n >= 1 && n <= 31);
+    if (pol && obce && nums.length >= 4) {
+      set(matura, 'ustneOd', iso(year, 4, Math.min(...nums)), 'Matura ustne (początek)', [5]);
+      set(matura, 'ustneDo', iso(year, 4, Math.max(...nums)), 'Matura ustne (koniec)', [5]);
+    } else notes.push('Matura: nie udało się odczytać okresu części ustnej');
+  } else notes.push('Matura: nie znaleziono opisu części ustnej');
+
+  // ---- matura: termin dodatkowy (czerwiec) ----
+  const dodSec = mEnd >= 0 ? t.slice(mEnd) : '';
+  const resI = dodSec.search(spaced('TERMIN OGŁASZANIA WYNIKÓW EGZAMINU MATURALNEGO W TERMINIE GŁÓWNYM I DODATKOWYM'));
+  const dod = resI >= 0 ? dodSec.slice(0, resI) : dodSec.slice(0, 6000);
+  const dodO = dod.match(/Część ustna egzaminu maturalnego (\d{1,2}) – (\d{1,2}) czerwca/);
+  const dodW = dod.search(/Część pisemna egzaminu maturalnego Czerwiec/);
+  const dodTab = dodW >= 0 ? dod.slice(dodW).split(/Informacja o miejscach/)[0] : '';
+  const dodDays = weekdayRows(dodTab, year, 5, notes, 'Matura dodatkowy');
+  const md = {};
+  set(md, 'od', dodDays[0] ?? null, 'Matura dodatkowy: początek części pisemnej', [6]);
+  set(md, 'do', dodDays.length ? dodDays[dodDays.length - 1] : null, 'Matura dodatkowy: koniec części pisemnej', [6]);
+  set(md, 'ustneOd', dodO ? iso(year, 5, +dodO[1]) : null, 'Matura dodatkowy: początek części ustnej', [6]);
+  set(md, 'ustneDo', dodO ? iso(year, 5, +dodO[2]) : null, 'Matura dodatkowy: koniec części ustnej', [6]);
+  if (Object.keys(md).length) matura.dodatkowy = md;
+
+  // ---- matura: wyniki (termin główny i dodatkowy) ----
+  const resSec = resI >= 0 ? dodSec.slice(resI) : '';
+  set(matura, 'wyniki', firstDate(resSec, new RegExp('Termin ogłaszania wyników egzaminu maturalnego ' + dateRe + ' r\\.')), 'Matura wyniki', [7]);
+
+  // ---- matura: termin poprawkowy ----
+  const popI = after(spaced('HARMONOGRAM EGZAMINU MATURALNEGO W TERMINIE POPRAWKOWYM'));
+  const pop = popI >= 0 ? t.slice(popI) : '';
+  const pw = pop.match(new RegExp('Część pisemna – ' + dateRe + ' r\\. \\( ?(\\p{L}+) ?\\) ?, godz\\. ?(\\d{1,2}:\\d\\d)', 'u'));
+  if (pw && checkWeekday(toDate(pw[1], pw[2], pw[3]), pw[4])) set(matura, 'poprawkowa', dtIso(toDate(pw[1], pw[2], pw[3]), pw[5]), 'Matura poprawkowa (pisemna)', [8]);
+  else notes.push('Matura poprawkowa (pisemna): nie udało się odczytać');
+  const pu = pop.match(new RegExp('Część ustna \\([^)]*\\) – ' + dateRe + ' r\\. \\( ?(\\p{L}+) ?\\)', 'u'));
+  if (pu && checkWeekday(toDate(pu[1], pu[2], pu[3]), pu[4])) set(matura, 'poprawkowaUstna', toDate(pu[1], pu[2], pu[3]), 'Matura poprawkowa (ustna)', [8]);
+  else notes.push('Matura poprawkowa (ustna): nie udało się odczytać');
+  set(matura, 'poprawkowaMiejsce', firstDate(pop, new RegExp('w terminie do ' + dateRe + ' r\\.')), 'Matura poprawkowa (miejsce egzaminu)', [8]);
+  const allRes = [...pop.matchAll(new RegExp('Termin ogłaszania wyników egzaminu maturalnego ' + dateRe + ' r\\.', 'g'))];
+  set(matura, 'wynikiPoprawkowa', allRes.length ? toDate(...allRes[allRes.length - 1].slice(1, 4)) : null, 'Matura wyniki poprawki', [9]);
+
+  const order = (o, keys) => Object.fromEntries(keys.filter((k) => o[k] !== undefined).map((k) => [k, o[k]]));
+  return {
+    dates: {
+      e8: order(e8, ['polski', 'matematyka', 'obcy', 'dodatkowy', 'wyniki']),
+      matura: order(matura, ['polski', 'matematyka', 'obcy', 'rozszerzoneOd', 'pisemneDo', 'ustneOd', 'ustneDo', 'dodatkowy', 'poprawkowa', 'poprawkowaUstna', 'poprawkowaMiejsce', 'wyniki', 'wynikiPoprawkowa']),
+    },
+    notes,
+  };
 }
 
 /** Walidacja wyniku parsera; zwraca listę problemów (pusta = wszystko spójne). */
@@ -288,15 +429,20 @@ export function validate(p, year) {
 // ======================================================================================
 /** Wpisy do terminy.json z wyniku parsera (E8: pierwszy egzamin polski; matura: polski pp, 9:00 – w maju czas letni +02:00). */
 export function entriesFromParsed(p, year) {
-  return {
+  const entries = {
     e8: { year, start: `${p.e8.main.polish}T09:00:00+02:00`, label: `Egzamin ósmoklasisty ${year}`, first: 'język polski' },
     matura: { year, start: `${p.matura.polishPP}T09:00:00+02:00`, label: `Matura ${year}`, first: 'język polski (poziom podstawowy)' },
   };
+  // pole opcjonalne `dates` (daty do FAQ w aplikacji) – tylko to, co udało się odczytać
+  for (const kind of ['e8', 'matura']) if (p.dates?.[kind] && Object.keys(p.dates[kind]).length) entries[kind].dates = p.dates[kind];
+  return entries;
 }
 
 export const sameYearEntry = (data, kind, year) => (Array.isArray(data?.[kind]) ? data[kind] : []).find((e) => e?.year === year) ?? null;
 export const hasYear = (data, year) => ['e8', 'matura'].every((k) => sameYearEntry(data, k, year));
-const sameEntry = (a, b) => !!a && !!b && a.start === b.start && a.label === b.label && a.first === b.first;
+/** JSON z posortowanymi kluczami – do porównywania pola `dates` niezależnie od kolejności. */
+const stable = (v) => JSON.stringify(v, (_, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a.localeCompare(b))) : x));
+const sameEntry = (a, b) => !!a && !!b && a.start === b.start && a.label === b.label && a.first === b.first && stable(a.dates ?? {}) === stable(b.dates ?? {});
 export const sameDates = (data, year, entries) => sameEntry(sameYearEntry(data, 'e8', year), entries.e8) && sameEntry(sameYearEntry(data, 'matura', year), entries.matura);
 
 /** Nowe dane: wpisy na dany rok podmienione, pozostałe lata zostają. */
@@ -311,7 +457,14 @@ export function applyEntries(data, year, entries, { today, source }) {
 
 /** Zapis z jednym wpisem w linii (czytelne różnice w gitcie). */
 export function serialize(data) {
-  const one = (e) => '{ ' + Object.entries(e).map(([k, v]) => `${JSON.stringify(k)}: ${JSON.stringify(v)}`).join(', ') + ' }';
+  const field = ([k, v]) => `${JSON.stringify(k)}: ${JSON.stringify(v)}`;
+  // daty szczegółowe (`dates`) w osobnych liniach, żeby różnice w gitcie były czytelne
+  const datesBlock = (d) => '{\n' + Object.entries(d).map(([k, v]) => `        ${JSON.stringify(k)}: ${v && typeof v === 'object' ? '{ ' + Object.entries(v).map(field).join(', ') + ' }' : JSON.stringify(v)}`).join(',\n') + '\n      }';
+  const one = (e) => {
+    const { dates, ...core } = e;
+    const base = Object.entries(core).map(field).join(', ');
+    return dates && Object.keys(dates).length ? `{ ${base},\n      "dates": ${datesBlock(dates)} }` : `{ ${base} }`;
+  };
   const list = (a) => (a?.length ? '[\n' + a.map((e) => '    ' + one(e)).join(',\n') + '\n  ]' : '[]');
   const lines = [
     `  "updated": ${JSON.stringify(data.updated ?? '')}`,
@@ -437,6 +590,7 @@ export async function sprawdzRok(year, log = () => {}) {
   const stamp = (v) => [v.parsed.published, ...v.parsed.updates].filter(Boolean).sort().pop() ?? '';
   valid.sort((a, b) => stamp(a).localeCompare(stamp(b)));
   const best = valid[valid.length - 1];
+  for (const n of best.parsed.notes ?? []) log(`  uwaga (daty dodatkowe, nie blokuje): ${n}`);
   const distinct = new Set(valid.map((v) => JSON.stringify([v.parsed.e8.main, v.parsed.matura.polishPP])));
   if (distinct.size > 1 && stamp(valid[0]) === stamp(best)) return { status: 'problem', details: ['kilka wersji komunikatu z tą samą datą ma różne terminy'] };
   return { status: 'ok', url: best.url, parsed: best.parsed, problems: [] };
