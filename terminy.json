@@ -1,0 +1,11 @@
+{
+  "updated": "2026-12-21",
+  "checked": "2026-12-21",
+  "source": "https://egzaminy.gov.pl/pliki/4656/99d14cc92b53d218c88166da39b536cc9d3e43ae3798ee01ee31bd4f06fe9aa3",
+  "e8": [
+    { "year": 2027, "start": "2027-05-10T09:00:00+02:00", "label": "Egzamin ósmoklasisty 2027", "first": "język polski" }
+  ],
+  "matura": [
+    { "year": 2027, "start": "2027-05-04T09:00:00+02:00", "label": "Matura 2027", "first": "język polski (poziom podstawowy)" }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "name": "matura-prosto-terminy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Automatyczne sprawdzanie harmonogramu egzaminów CKE dla aplikacji Matura Prosto!",
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "sprawdz": "node sprawdz.mjs"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "pdfjs-dist": "4.10.38"
+  }
+}
